@@ -60,7 +60,7 @@ export function PeriodCoverageLine({ coverage }) {
   if (!coverage || coverage.count === coverage.total) return null;
   return (
     <p className="mt-1 text-xs text-indigo-700">
-      Médiane sur {coverage.count}/{coverage.total} athlètes (périodes personnalisées)
+      Médiane sur {coverage.count}/{coverage.total} athlètes (périodes personnalisées ou blessures exclues)
     </p>
   );
 }
