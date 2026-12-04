@@ -22,6 +22,7 @@ import AxisScaleToggle from '../components/dashboard/AxisScaleToggle';
 import { DEFAULT_AXIS_SETTINGS } from '../components/dashboard/chartStyle';
 import { highlightColors, buildHighlightDays } from '../components/dashboard/sessionHighlights';
 import AthletePeriodsPanel, { effectiveAthletePeriods, isInAthletePeriod, athletePeriodStart } from '../components/dashboard/AthletePeriodsPanel';
+import { INJURY_EXCLUSION_MODES, injuryExclusionsByAthlete, isDuringInjury } from '@/lib/medical';
 import { REFERENCE_STAT_DEFS, EMA_STAT_DEFS, EMPTY_ADVANCED_STATS, computeMetricStats } from '@/lib/advancedStats';
 import {
   Users, Activity, TrendingUp, Calendar, Filter,
@@ -188,6 +189,18 @@ export default function CoachDashboard() {
   const setAthletePeriods = (next) => {
     setAthletePeriodsState(next);
     try { localStorage.setItem('dashboardAthletePeriods', JSON.stringify(next)); } catch { /* stockage indisponible */ }
+  };
+  // Exclusion des jours où l'athlète est blessé selon le module médical
+  // ('off' | 'blesse' | 'all', mémorisée dans le navigateur)
+  const [injuryExclusionMode, setInjuryExclusionModeState] = useState(() => {
+    try {
+      const stored = localStorage.getItem('dashboardInjuryExclusion');
+      return INJURY_EXCLUSION_MODES.some(m => m.value === stored) ? stored : 'off';
+    } catch { return 'off'; }
+  });
+  const setInjuryExclusionMode = (next) => {
+    setInjuryExclusionModeState(next);
+    try { localStorage.setItem('dashboardInjuryExclusion', next); } catch { /* stockage indisponible */ }
   };
 
   useEffect(() => {
@@ -710,6 +723,22 @@ export default function CoachDashboard() {
     [athletePeriods, selectedAthleteEmails, startDate, endDate]
   );
   const customPeriodCount = Object.keys(activeAthletePeriods).length;
+
+  // Blessures des athlètes sélectionnés (lues seulement si l'option est active)
+  const injuryExclusionEnabled = (isAdmin || isCoach) && injuryExclusionMode !== 'off';
+  const { data: selectedInjuries = [] } = useQuery({
+    queryKey: ['dashboard-injuries', selectedAthleteEmails],
+    queryFn: () => base44.entities.Injury.filterIn('athlete_email', selectedAthleteEmails, 'injury_date'),
+    enabled: injuryExclusionEnabled && selectedAthleteEmails.length > 0,
+  });
+  const injuryExclusions = useMemo(
+    () => (injuryExclusionEnabled ? injuryExclusionsByAthlete(selectedInjuries, injuryExclusionMode) : {}),
+    [injuryExclusionEnabled, selectedInjuries, injuryExclusionMode]
+  );
+  const injuredAthleteCount = selectedAthleteEmails.filter(email => injuryExclusions[email]).length;
+  // Une saisie est retenue si elle tombe dans la période de l'athlète et hors blessure
+  const isLogIncluded = (log) => isInAthletePeriod(activeAthletePeriods, log) && !isDuringInjury(injuryExclusions, log);
+  const hasPerAthleteFilter = customPeriodCount > 0 || injuredAthleteCount > 0;
   const selectedAthletesForPeriods = selectedAthleteEmails.map(email =>
     selectableAthletes.find(a => a.email === email) || { email, name: email });
 
@@ -718,13 +747,13 @@ export default function CoachDashboard() {
     const logDate = parseISO(log.training_date);
     const inDateRange = logDate >= dateRange.start && logDate <= dateRange.end;
     const matchesSessionType = matchesSessionTypes(log, sessionTypeFilters);
-    return inDateRange && matchesSessionType && isInAthletePeriod(activeAthletePeriods, log);
+    return inDateRange && matchesSessionType && isLogIncluded(log);
   });
 
   // Nombre d'athlètes sélectionnés dont la période couvre un jour donné
   // (affiché dans l'infobulle des médianes quand des périodes individuelles sont actives)
   const periodCoverage = (day) => ({
-    count: selectedAthleteEmails.filter(email => isInAthletePeriod(activeAthletePeriods, { athlete_email: email, training_date: day })).length,
+    count: selectedAthleteEmails.filter(email => isLogIncluded({ athlete_email: email, training_date: day })).length,
     total: selectedAthleteEmails.length,
   });
 
@@ -788,7 +817,7 @@ export default function CoachDashboard() {
         athlete_name: day.athlete_name,
         athlete_email: 'group',
         duration_minutes: null,
-        ...(withCoverage && customPeriodCount > 0 ? { __periodCoverage: periodCoverage(day.training_date) } : {}),
+        ...(withCoverage && hasPerAthleteFilter ? { __periodCoverage: periodCoverage(day.training_date) } : {}),
         ...medians
       };
     });
@@ -802,7 +831,8 @@ export default function CoachDashboard() {
     const limit = selectedAthleteEmails.length <= 1
       ? athletePeriodStart(activeAthletePeriods, log.athlete_email, startDate)
       : startDate;
-    return log.training_date < limit && matchesSessionTypes(log, sessionTypeFilters);
+    return log.training_date < limit && matchesSessionTypes(log, sessionTypeFilters)
+      && !isDuringInjury(injuryExclusions, log);
   }), false);
 
   const logsWithLabels = processedLogs;
@@ -823,8 +853,8 @@ export default function CoachDashboard() {
   const analysisPeriodLogs = useMemo(
     () => analysisAthleteLogs.filter(log =>
       log.training_date >= startDate && log.training_date <= endDate && matchesSessionTypes(log, sessionTypeFilters)
-      && isInAthletePeriod(activeAthletePeriods, log)),
-    [analysisAthleteLogs, startDate, endDate, sessionTypeFilters, activeAthletePeriods]
+      && isInAthletePeriod(activeAthletePeriods, log) && !isDuringInjury(injuryExclusions, log)),
+    [analysisAthleteLogs, startDate, endDate, sessionTypeFilters, activeAthletePeriods, injuryExclusions]
   );
   const analysisGlobalFilters = useMemo(
     () => ({ startDate, endDate, sessionTypes: sessionTypeFilters }),
@@ -1296,6 +1326,11 @@ export default function CoachDashboard() {
                       {customPeriodCount} athlète{customPeriodCount > 1 ? 's' : ''} avec une période personnalisée
                     </Badge>
                   )}
+                  {injuredAthleteCount > 0 && (
+                    <Badge className="bg-red-100 text-red-700 hover:bg-red-100">
+                      Blessures exclues ({injuredAthleteCount} athlète{injuredAthleteCount > 1 ? 's' : ''})
+                    </Badge>
+                  )}
                 </div>
               )}
               {Object.keys(dynamicSessionTypes.labels).length > 0 && (
@@ -1324,6 +1359,38 @@ export default function CoachDashboard() {
                   startDate={startDate}
                   endDate={endDate}
                 />
+                <div className="mt-4 pt-3 border-t border-slate-100">
+                  <h4 className="text-sm font-semibold text-slate-800 mb-1">Périodes de blessure</h4>
+                  <p className="text-sm text-slate-600 mb-2">
+                    Retire des graphiques et des statistiques les saisies faites pendant une blessure enregistrée dans le module médical.
+                  </p>
+                  <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Exclusion des périodes de blessure">
+                    {INJURY_EXCLUSION_MODES.map(mode => {
+                      const active = injuryExclusionMode === mode.value;
+                      return (
+                        <Button
+                          key={mode.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          variant={active ? 'secondary' : 'outline'}
+                          size="sm"
+                          className={`h-8 ${active && mode.value !== 'off' ? 'border-red-300 bg-red-50 text-red-700 hover:bg-red-100' : ''}`}
+                          onClick={() => setInjuryExclusionMode(mode.value)}
+                        >
+                          {mode.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  {injuryExclusionMode !== 'off' && selectedAthleteEmails.length > 0 && (
+                    <p className="text-xs text-slate-500 mt-2">
+                      {injuredAthleteCount > 0
+                        ? `${injuredAthleteCount} athlète${injuredAthleteCount > 1 ? 's' : ''} sélectionné${injuredAthleteCount > 1 ? 's' : ''} concerné${injuredAthleteCount > 1 ? 's' : ''}.`
+                        : 'Aucune blessure correspondante pour les athlètes sélectionnés.'}
+                    </p>
+                  )}
+                </div>
               </div>
             )}
             {highlightableTypes.length > 0 && (

@@ -87,3 +87,68 @@ export const daysBetween = (startIso, endIso) => {
   const end = new Date(`${endIso || todayISO()}T00:00:00`);
   return Math.max(0, Math.round((end - start) / 86400000));
 };
+
+// ─── Exclusion des périodes de blessure (tableau de bord) ────────────────────
+//
+// Modes : 'off' (rien d'exclu), 'blesse' (seulement les jours au statut
+// « Blessé »), 'all' (toute la blessure, de la date de blessure jusqu'au
+// retour). La date de fin (end_date) est le jour où l'athlète redevient
+// disponible : elle n'est pas exclue.
+
+export const INJURY_EXCLUSION_MODES = [
+  { value: 'off',    label: 'Ne rien exclure' },
+  { value: 'blesse', label: 'Statut « Blessé » uniquement' },
+  { value: 'all',    label: "Toute la blessure (jusqu'au retour)" },
+];
+
+const shiftISO = (iso, days) => {
+  const d = new Date(`${iso}T00:00:00`);
+  d.setDate(d.getDate() + days);
+  return d.toLocaleDateString('en-CA');
+};
+
+// Plages exclues d'une blessure : [{ start, end }] bornes incluses.
+// Une blessure encore ouverte est exclue jusqu'à une date lointaine : les
+// saisies futures restent exclues tant qu'elle n'est pas clôturée.
+export function injuryExclusionRanges(injury, mode) {
+  if (!injury?.injury_date || mode === 'off') return [];
+  const stop = injury.end_date ? shiftISO(injury.end_date, -1) : '9999-12-31';
+
+  if (mode === 'all') {
+    return injury.injury_date <= stop ? [{ start: injury.injury_date, end: stop }] : [];
+  }
+
+  // Statut « Blessé » : du passage au statut jusqu'au statut suivant (exclu)
+  const history = [...(injury.status_history || [])]
+    .filter(h => h?.date)
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  if (history.length === 0) {
+    // Pas d'historique : seul le statut actuel renseigne
+    return injury.status === 'blesse' && injury.injury_date <= stop
+      ? [{ start: injury.injury_date, end: stop }] : [];
+  }
+  const ranges = [];
+  history.forEach((h, i) => {
+    if (h.status !== 'blesse') return;
+    const next = history[i + 1];
+    const end = next ? shiftISO(next.date, -1) : stop;
+    const clampedEnd = end < stop ? end : stop;
+    if (h.date <= clampedEnd) ranges.push({ start: h.date, end: clampedEnd });
+  });
+  return ranges;
+}
+
+// { email: [{ start, end }, …] } pour une liste de blessures
+export function injuryExclusionsByAthlete(injuries, mode) {
+  const result = {};
+  if (mode === 'off') return result;
+  (injuries || []).forEach(injury => {
+    const ranges = injuryExclusionRanges(injury, mode);
+    if (ranges.length === 0) return;
+    (result[injury.athlete_email] ||= []).push(...ranges);
+  });
+  return result;
+}
+
+export const isDuringInjury = (exclusions, log) =>
+  !!exclusions[log.athlete_email]?.some(r => log.training_date >= r.start && log.training_date <= r.end);
